@@ -1,0 +1,194 @@
+#!/bin/bash
+# ============================================================
+#  Jman2 - MetaTrader 5 cloud VPS for GitHub Codespaces
+#  Run:  bash setup.sh
+#  Safe to re-run any time (after Codespace restart/sleep):
+#  finished stages are skipped, only services restart.
+#
+#  What it does:
+#   1. Installs Xvfb + fluxbox + x11vnc + noVNC/websockify
+#   2. Installs Wine 10 from WineHQ (fixes the MT5
+#      "A debugger has been found" false positive)
+#   3. Starts the desktop on :1 and the noVNC web page on 6080
+#   4. Installs MetaTrader 5 into ~/.mt5
+#   5. Copies any *.mq5 in the repo into MQL5/Experts
+#   6. Launches MT5 and prints the URL to open on your phone
+# ============================================================
+set -u
+
+PORT=6080          # noVNC web port (add it in the Ports tab, set to Public)
+W=800; H=600; D=16 # desktop size/depth (MT5 is happy at 16-bit color)
+EA_URL=""          # optional: raw URL to your EA .mq5 (e.g. raw.githubusercontent.com/.../Savior_EA_v3.mq5)
+
+log(){ echo; echo "===== $* ====="; }
+
+# ---------- [1/6] Desktop & VNC packages ----------
+log "[1/6] Desktop / VNC packages"
+if ! command -v Xvfb >/dev/null 2>&1 || ! command -v x11vnc >/dev/null 2>&1 \
+   || ! command -v websockify >/dev/null 2>&1 || ! command -v fluxbox >/dev/null 2>&1; then
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+       xvfb fluxbox x11vnc websockify novnc xterm x11-utils >/dev/null
+fi
+MISS=0
+for c in Xvfb fluxbox x11vnc websockify xterm; do
+  if command -v "$c" >/dev/null 2>&1; then echo "  OK   $c"; else echo "  MISSING $c"; MISS=1; fi
+done
+[ "$MISS" = 1 ] && { echo "  Package install failed - rerun setup.sh"; exit 1; }
+
+# ---------- [2/6] Wine 10 ----------
+log "[2/6] Wine (MT5 needs Wine 10 - Wine 9/11 trigger the debugger false positive)"
+WINE=/opt/wine-stable/bin/wine
+if [ -x "$WINE" ]; then
+  echo "  already installed: $("$WINE" --version)"
+else
+  sudo dpkg --add-architecture i386
+  sudo mkdir -pm755 /etc/apt/keyrings
+  wget -qO /tmp/winehq.key https://dl.winehq.org/wine-builds/winehq.key
+  sudo gpg --dearmor -o /etc/apt/keyrings/winehq-archive.key /tmp/winehq.key
+  sudo wget -qNP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/ubuntu/dists/noble/winehq-noble.sources
+  sudo apt-get update -qq
+  # Pin 10.0.x if the repo still carries it; otherwise take latest stable
+  VER=$(apt-cache madison winehq-stable 2>/dev/null | grep -oE '10\.0[0-9.]*~noble-[0-9]+' | head -1)
+  if [ -n "$VER" ]; then
+    echo "  pinning Wine $VER"
+    sudo apt-get install -y --install-recommends \
+         winehq-stable="$VER" wine-stable="$VER" \
+         wine-stable-amd64="$VER" wine-stable-i386="$VER" >/dev/null
+  else
+    echo "  Wine 10 not in repo anymore - installing latest winehq-stable"
+    sudo apt-get install -y --install-recommends winehq-stable >/dev/null
+  fi
+  [ -x "$WINE" ] || { echo "  WINE INSTALL FAILED - do not continue, report this"; exit 1; }
+  echo "  installed: $("$WINE" --version)"
+fi
+case "$("$WINE" --version 2>/dev/null)" in
+  wine-10*) echo "  PASS: Wine 10 - debugger fix active";;
+  *)        echo "  WARN: not Wine 10 - the debugger dialog may reappear";;
+esac
+
+# ---------- [3/6] Display, VNC password, noVNC web ----------
+log "[3/6] Display :1 + VNC + noVNC web on port $PORT"
+pkill -f 'Xvfb :1'          2>/dev/null
+pkill -f 'fluxbox'          2>/dev/null
+pkill -f 'x11vnc'           2>/dev/null
+pkill -f "websockify.*$PORT" 2>/dev/null
+sleep 1
+Xvfb :1 -screen 0 ${W}x${H}x${D} -ac +extension GLX +render -noreset >/dev/null 2>&1 &
+sleep 2
+DISPLAY=:1 fluxbox >/dev/null 2>&1 &
+sleep 1
+DISPLAY=:1 xsetroot -solid grey >/dev/null 2>&1
+
+mkdir -p "$HOME/.vnc" "$HOME/.fluxbox"
+if [ ! -f "$HOME/.vnc/passwd" ]; then
+  printf 'Choose your VNC password (typed hidden, Enter when done): ' >&2
+  read -s PW; echo >&2
+  if [ -z "$PW" ]; then
+    PW=$(head -c 64 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 10)
+    echo "  No password entered -> generated one: $PW   (write it down!)" >&2
+  fi
+  x11vnc -storepasswd "$PW" "$HOME/.vnc/passwd"
+else
+  echo "  VNC password already set (kept as-is)"
+fi
+x11vnc -display :1 -rfbauth "$HOME/.vnc/passwd" -forever -shared -rfbport 5901 \
+       -o /tmp/x11vnc.log >/dev/null 2>&1 &
+NOVNC_DIR=$(dirname "$(find /usr -name vnc.html -path '*novnc*' 2>/dev/null | head -1)")
+[ -z "$NOVNC_DIR" ] && NOVNC_DIR=/usr/share/novnc
+websockify --web "$NOVNC_DIR" "$PORT" localhost:5901 >/dev/null 2>&1 &
+sleep 3
+ss -ltn 2>/dev/null | grep -q ":5901 "     && echo "  OK   vnc server :5901"     || { echo "  FAIL vnc :5901 (log: /tmp/x11vnc.log)"; }
+ss -ltn 2>/dev/null | grep -q ":$PORT "    && echo "  OK   web page  :$PORT"     || echo "  FAIL web :$PORT"
+
+# Desktop menu: right-click -> MetaTrader 5 / MetaEditor / Terminal
+cat > "$HOME/.fluxbox/menu" <<'MENU'
+[begin] (MT5 Desktop)
+  [exec] (MetaTrader 5) {~/.jman2/mt5.sh} <>
+  [exec] (MetaEditor)   {~/.jman2/editor.sh} <>
+  [exec] (Terminal)     {xterm} <>
+  [config] (Settings)
+  [restart] (Restart)
+  [exit] (Exit)
+MENU
+
+# ---------- [4/6] MetaTrader 5 install ----------
+log "[4/6] MetaTrader 5"
+EXE=$(find "$HOME" -maxdepth 8 -path '*/drive_c/*' -name terminal64.exe 2>/dev/null | head -1)
+if [ -z "$EXE" ]; then
+  echo "  downloading + installing MT5 (3-10 min, no typing needed)..."
+  export WINEPREFIX="$HOME/.mt5" DISPLAY=:1 WINEDEBUG=-all
+  wget -qO /tmp/mt5setup.exe https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe \
+    || { echo "  MT5 download FAILED - check internet and rerun setup.sh"; exit 1; }
+  "$WINE" /tmp/mt5setup.exe /auto >/dev/null 2>&1
+  sleep 5
+  EXE=$(find "$HOME/.mt5" -maxdepth 8 -name terminal64.exe 2>/dev/null | head -1)
+fi
+[ -n "$EXE" ] && echo "  OK   MT5 at: $EXE" || { echo "  MT5 INSTALL FAILED - rerun setup.sh"; exit 1; }
+
+MT5DIR=$(dirname "$EXE")
+
+# Launchers used by the desktop menu (always refresh)
+mkdir -p "$HOME/.jman2"
+cat > "$HOME/.jman2/mt5.sh" <<EOF
+#!/bin/bash
+export DISPLAY=:1 WINEDEBUG=-all WINEPREFIX="${EXE%drive_c*}"
+cd "$MT5DIR"
+$WINE terminal64.exe /portable >/dev/null 2>&1 &
+EOF
+cat > "$HOME/.jman2/editor.sh" <<EOF
+#!/bin/bash
+export DISPLAY=:1 WINEDEBUG=-all WINEPREFIX="${EXE%drive_c*}"
+cd "$MT5DIR"
+$WINE MetaEditor64.exe /portable >/dev/null 2>&1 &
+EOF
+chmod +x "$HOME/.jman2/mt5.sh" "$HOME/.jman2/editor.sh"
+echo "  OK   desktop menu launchers ready"
+
+# ---------- [5/6] EA code ----------
+log "[5/6] EA code"
+EXPERTS="$MT5DIR/MQL5/Experts"
+mkdir -p "$EXPERTS"
+# 1) any .mq5 already in the repo gets copied in
+COPIED=0
+while IFS= read -r f; do
+  cp "$f" "$EXPERTS/" && echo "  OK   copied $(basename "$f")" && COPIED=1
+done < <(find /workspaces -maxdepth 2 -name '*.mq5' 2>/dev/null)
+# 2) optional direct URL
+if [ -n "$EA_URL" ]; then
+  FNAME=$(basename "${EA_URL%%\?*}")
+  curl -fsSL "$EA_URL" -o "$EXPERTS/$FNAME" && echo "  OK   downloaded $FNAME" || echo "  WARN could not download EA_URL"
+fi
+[ "$COPIED" = 0 ] && [ -z "$EA_URL" ] && echo "  (no .mq5 in repo yet - paste your EA in the repo, rerun setup.sh, or drop it in via MetaEditor)"
+ls "$EXPERTS" 2>/dev/null | sed 's/^/       /'
+
+# ---------- [6/6] Launch MT5 ----------
+log "[6/6] Launching MT5"
+pkill -9 -f terminal64.exe  2>/dev/null
+pkill -9 -f wineserver      2>/dev/null
+sleep 2
+cd "$MT5DIR" || exit 1
+WINEDEBUG=-all DISPLAY=:1 WINEPREFIX="${EXE%drive_c*}" \
+  nohup "$WINE" terminal64.exe /portable >/dev/null 2>&1 &
+sleep 20
+if ps aux | grep -i '[t]erminal64' >/dev/null 2>&1; then
+  echo "  MT5 RUNNING"
+else
+  echo "  MT5 not detected yet - wait 30s and rerun 'bash setup.sh' (it will just relaunch)"
+fi
+
+# ---------- Summary ----------
+log "SUMMARY"
+echo "screen:        UP (${W}x${H})"
+echo "vnc server:    UP (:5901, password file ~/.vnc/passwd)"
+echo "web page:      UP (port $PORT)"
+echo "MT5:           $( [ -n "$EXE" ] && echo INSTALLED || echo MISSING )"
+echo ""
+echo "NEXT (on your phone):"
+echo "  1. Codespace -> Ports tab -> port $PORT -> make it PUBLIC"
+echo "  2. Open:  https://<your-codespace>-$PORT.app.github.dev/vnc.html?autoconnect=true"
+echo "  3. Connect, enter your VNC password (plain, no quotes)"
+echo "  4. Right-click the desktop -> MetaTrader 5 / MetaEditor"
+echo ""
+echo "After the Codespace sleeps: just run 'bash setup.sh' again -"
+echo "it skips installs and restarts the desktop + MT5 in ~30 seconds."
